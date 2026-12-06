@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { X, Send, Mail, MessageCircle, AlertCircle } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { X, Send, Mail, MessageCircle, AlertCircle, Paperclip } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { integrationsApi } from '../api/integrations';
 import { conversationsApi } from '../api/conversations';
@@ -25,6 +25,8 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
   const [content, setContent] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [telegramContacts, setTelegramContacts] = useState<TelegramContact[]>([]);
+  const [files, setFiles] = useState<File[]>([]);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
 
   // Fetch connected accounts
   const { data: accounts = [] } = useQuery<ConnectedAccount[]>({
@@ -40,8 +42,8 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
     enabled: isOpen && provider === 'telegram',
   });
 
-  const gmailAccounts = accounts.filter((acc) => acc.provider === 'gmail');
-  const telegramAccounts = accounts.filter((acc) => acc.provider === 'telegram');
+  const gmailAccounts = accounts.filter((acc) => acc.provider === 'gmail' && acc.status === 'connected');
+  const telegramAccounts = accounts.filter((acc) => acc.provider === 'telegram' && acc.status === 'connected');
 
   // Extract Telegram contacts from conversations
   useEffect(() => {
@@ -73,6 +75,7 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
       setTo('');
       setSubject('');
       setContent('');
+      setFiles([]);
       setIsSending(false);
     }
   }, [isOpen]);
@@ -87,8 +90,8 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
   }, [provider, gmailAccounts, telegramAccounts, selectedAccountId]);
 
   const handleSend = async () => {
-    if (!selectedAccountId || !to || !content) {
-      showErrorNotification('Please fill in all required fields');
+    if (!selectedAccountId || !to || (!content.trim() && files.length === 0)) {
+      showErrorNotification('Add a recipient and a message or attachment.');
       return;
     }
 
@@ -100,6 +103,7 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
         to,
         subject: provider === 'gmail' ? subject : undefined,
         content,
+        files,
       });
 
       const successMessage = provider === 'gmail' 
@@ -137,6 +141,33 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
     } finally {
       setIsSending(false);
     }
+  };
+
+  const addAttachments = (selection: FileList | null) => {
+    if (!selection?.length) return;
+
+    const selectedFiles = Array.from(selection);
+    const accepted: File[] = [];
+    let totalSize = files.reduce((total, file) => total + file.size, 0);
+
+    for (const file of selectedFiles) {
+      if (files.length + accepted.length >= 5) {
+        showErrorNotification('You can attach up to 5 files.');
+        break;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        showErrorNotification(`${file.name} is larger than 10 MB.`);
+        continue;
+      }
+      if (totalSize + file.size > 20 * 1024 * 1024) {
+        showErrorNotification('Attachments must total 20 MB or less.');
+        continue;
+      }
+      accepted.push(file);
+      totalSize += file.size;
+    }
+
+    if (accepted.length) setFiles((current) => [...current, ...accepted]);
   };
 
   if (!isOpen) return null;
@@ -191,7 +222,7 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
                   <div className="flex-1 text-left">
                     <div className="font-medium text-gray-900">Telegram</div>
                     <div className="text-sm text-gray-500">
-                      Send message to {telegramAccounts.length} connected bot{telegramAccounts.length > 1 ? 's' : ''}
+                      Send messages from {telegramAccounts.length} connected personal account{telegramAccounts.length > 1 ? 's' : ''}
                     </div>
                   </div>
                 </button>
@@ -236,7 +267,7 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
               {provider === 'telegram' && telegramAccounts.length > 1 && (
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">
-                    From Bot
+                    From Telegram account
                   </label>
                   <select
                     value={selectedAccountId}
@@ -297,8 +328,7 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
                           💡 No Telegram contacts yet
                         </p>
                         <p className="text-xs text-blue-700">
-                          To send messages, users must first send <code className="bg-blue-100 px-1 rounded">/start</code> to your bot.
-                          Once someone messages your bot, they will appear in this list.
+                          Start or open a conversation with this contact in Telegram first. Recent chats will appear here after sync.
                         </p>
                       </div>
                     )}
@@ -326,7 +356,7 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
               {/* Content */}
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Message<span className="text-red-500 ml-1">*</span>
+                  Message{files.length === 0 && <span className="text-red-500 ml-1">*</span>}
                 </label>
                 <textarea
                   value={content}
@@ -336,6 +366,35 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
                   className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent resize-none"
                   disabled={isSending}
                 />
+              </div>
+
+              <div>
+                <input
+                  ref={attachmentInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => {
+                    addAttachments(event.target.files);
+                    event.target.value = '';
+                  }}
+                />
+                <button type="button" onClick={() => attachmentInputRef.current?.click()} disabled={isSending} className="inline-flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+                  <Paperclip size={16} /> Add attachment
+                </button>
+                <span className="ml-2 text-xs text-gray-500">Up to 5 files, 10 MB each, 20 MB total</span>
+                {files.length > 0 && (
+                  <ul className="mt-2 space-y-1">
+                    {files.map((file, index) => (
+                      <li key={`${file.name}-${index}`} className="flex items-center justify-between text-sm text-gray-600 bg-gray-50 rounded px-3 py-2">
+                        <span className="truncate">{file.name} <span className="text-gray-400">({(file.size / 1024 / 1024).toFixed(1)} MB)</span></span>
+                        <button type="button" onClick={() => setFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))} aria-label={`Remove ${file.name}`} className="ml-2 text-gray-400 hover:text-red-600">
+                          <X size={16} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
 
               {/* Back Button */}
@@ -362,7 +421,7 @@ export function ComposeModal({ isOpen, onClose }: ComposeModalProps) {
             </button>
             <button
               onClick={handleSend}
-              disabled={isSending || !to || !content}
+              disabled={isSending || !to || (!content.trim() && files.length === 0)}
               className="flex items-center gap-2 px-6 py-2 bg-primary-600 text-white text-sm font-medium rounded-lg hover:bg-primary-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               {isSending ? (

@@ -1,17 +1,36 @@
 ﻿import { useQuery } from '@tanstack/react-query';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Mail, MessageCircle, RefreshCw, Inbox, Search, X } from 'lucide-react';
+import { Mail, MessageCircle, RefreshCw, Inbox, Search, X, Filter, Layers, ChevronDown } from 'lucide-react';
 import { conversationsApi } from '../api/conversations';
 import { useSocketEvent } from '../hooks/useSocket';
 import { formatDistanceToNow } from '../utils/date';
 import { useState } from 'react';
 
 type FilterType = 'all' | 'gmail' | 'telegram';
+type TriageFilter = 'all' | 'attention' | 'unread' | 'followup';
+type GroupBy = 'none' | 'provider' | 'account' | 'priority';
+
+function getPriority(conversation: { isPriority: boolean; followUpAt?: string | null }) {
+  const followUpAt = conversation.followUpAt ? new Date(conversation.followUpAt).getTime() : null;
+  if (followUpAt !== null && followUpAt <= Date.now()) return 'Urgent';
+  if (conversation.isPriority) return 'Priority';
+  if (followUpAt !== null && followUpAt <= Date.now() + 24 * 60 * 60 * 1000) return 'Soon';
+  return 'Normal';
+}
+
+function getPreviewText(preview: string | undefined, provider: string): string {
+  if (!preview) return 'No messages yet';
+  if (provider !== 'gmail' || !/<\/?[a-z][\s\S]*>/i.test(preview)) return preview;
+  const text = new DOMParser().parseFromString(preview, 'text/html').body.textContent || '';
+  return text.replace(/\s+/g, ' ').trim() || 'Email message';
+}
 
 export default function ConversationList() {
   const navigate = useNavigate();
   const { id: selectedId } = useParams();
   const [filter, setFilter] = useState<FilterType>('all');
+  const [triageFilter, setTriageFilter] = useState<TriageFilter>('all');
+  const [groupBy, setGroupBy] = useState<GroupBy>('none');
   const [searchQuery, setSearchQuery] = useState('');
 
   const { data: conversations = [], isLoading, refetch } = useQuery({
@@ -46,13 +65,16 @@ export default function ConversationList() {
   // Filter conversations based on selected filter
   const filteredConversations = conversations.filter((conv) => {
     if (filter === 'all') return true;
-    if (filter === 'gmail') return conv.connectedAccount.provider === 'gmail';
-    if (filter === 'telegram') return conv.connectedAccount.provider === 'telegram';
+    if (filter === 'gmail' && conv.connectedAccount.provider !== 'gmail') return false;
+    if (filter === 'telegram' && conv.connectedAccount.provider !== 'telegram') return false;
     return true;
   });
 
   // Apply search filter
   const searchedConversations = filteredConversations.filter((conv) => {
+    if (triageFilter === 'unread' && conv.unreadCount === 0) return false;
+    if (triageFilter === 'followup' && !conv.followUpAt) return false;
+    if (triageFilter === 'attention' && conv.unreadCount === 0 && getPriority(conv) === 'Normal') return false;
     if (!searchQuery.trim()) return true;
     
     const query = searchQuery.toLowerCase();
@@ -62,6 +84,25 @@ export default function ConversationList() {
       conv.connectedAccount.displayName.toLowerCase().includes(query)
     );
   });
+
+  const groupedConversations = (() => {
+    const groups = new Map<string, typeof searchedConversations>();
+    const priorityOrder: Record<string, number> = { Urgent: 0, Priority: 1, Soon: 2, Normal: 3 };
+    const sorted = [...searchedConversations].sort((a, b) =>
+      priorityOrder[getPriority(a)] - priorityOrder[getPriority(b)] ||
+      new Date(b.lastActivityAt).getTime() - new Date(a.lastActivityAt).getTime()
+    );
+    for (const conversation of sorted) {
+      const group = groupBy === 'provider'
+        ? conversation.connectedAccount.provider === 'gmail' ? 'Gmail' : 'Telegram'
+        : groupBy === 'account'
+          ? conversation.connectedAccount.displayName
+          : groupBy === 'priority' ? `${getPriority(conversation)} priority` : '';
+      const key = groupBy === 'none' ? '' : group;
+      groups.set(key, [...(groups.get(key) || []), conversation]);
+    }
+    return [...groups.entries()];
+  })();
 
   const gmailCount = conversations.filter((c) => c.connectedAccount.provider === 'gmail').length;
   const telegramCount = conversations.filter((c) => c.connectedAccount.provider === 'telegram').length;
@@ -132,45 +173,73 @@ export default function ConversationList() {
         </div>
 
         {/* Filter Tabs */}
-        <div className="flex space-x-1 bg-gray-100 rounded-lg p-1">
+        <div className="grid grid-cols-3 gap-1 rounded-lg bg-gray-100 p-1">
           <button
             onClick={() => setFilter('all')}
-            className={`flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-md text-sm font-medium transition-all ${
+            className={`flex min-w-0 items-center justify-center gap-1 px-1.5 py-2 rounded-md text-xs sm:text-sm font-medium transition-all ${
               filter === 'all'
                 ? 'bg-white text-gray-900 shadow-sm'
                 : 'text-gray-600 hover:text-gray-900'
             }`}
           >
-            <Inbox size={16} />
-            <span>All</span>
-            <span className="text-xs text-gray-500">({conversations.length})</span>
+            <Inbox size={15} className="shrink-0" />
+            <span className="whitespace-nowrap">All</span>
+            <span className="text-[10px] text-gray-500 sm:text-xs">{conversations.length}</span>
           </button>
 
           <button
             onClick={() => setFilter('gmail')}
-            className={`flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-md text-sm font-medium transition-all ${
+            className={`flex min-w-0 items-center justify-center gap-1 px-1.5 py-2 rounded-md text-xs sm:text-sm font-medium transition-all ${
               filter === 'gmail'
                 ? 'bg-white text-gray-900 shadow-sm'
                 : 'text-gray-600 hover:text-gray-900'
             }`}
           >
-            <Mail size={16} />
-            <span>Gmail</span>
-            <span className="text-xs text-gray-500">({gmailCount})</span>
+            <Mail size={15} className="shrink-0" />
+            <span className="whitespace-nowrap">Gmail</span>
+            <span className="text-[10px] text-gray-500 sm:text-xs">{gmailCount}</span>
           </button>
 
           <button
             onClick={() => setFilter('telegram')}
-            className={`flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-md text-sm font-medium transition-all ${
+            className={`flex min-w-0 items-center justify-center gap-1 px-1.5 py-2 rounded-md text-xs sm:text-sm font-medium transition-all ${
               filter === 'telegram'
                 ? 'bg-white text-gray-900 shadow-sm'
                 : 'text-gray-600 hover:text-gray-900'
             }`}
           >
-            <MessageCircle size={16} />
-            <span>Telegram</span>
-            <span className="text-xs text-gray-500">({telegramCount})</span>
+            <MessageCircle size={15} className="shrink-0" />
+            <span className="whitespace-nowrap">Telegram</span>
+            <span className="text-[10px] text-gray-500 sm:text-xs">{telegramCount}</span>
           </button>
+        </div>
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="px-1 text-[10px] font-semibold uppercase tracking-wider text-gray-500">Triage</span>
+            <span className="flex min-w-0 items-center gap-2 rounded-lg border border-gray-200 bg-white px-2.5 text-gray-500 shadow-sm focus-within:border-primary-400 focus-within:ring-2 focus-within:ring-primary-100">
+              <Filter size={15} className="shrink-0" aria-hidden="true" />
+              <select aria-label="Triage conversations" value={triageFilter} onChange={(event) => setTriageFilter(event.target.value as TriageFilter)} className="min-w-0 flex-1 appearance-none bg-transparent py-2.5 text-xs font-medium text-gray-700 outline-none">
+              <option value="all">All</option>
+              <option value="attention">Needs attention</option>
+              <option value="unread">Unread</option>
+              <option value="followup">Follow-ups</option>
+              </select>
+              <ChevronDown size={14} className="shrink-0" aria-hidden="true" />
+            </span>
+          </label>
+          <label className="flex min-w-0 flex-col gap-1.5">
+            <span className="px-1 text-[10px] font-semibold uppercase tracking-wider text-gray-500">Group by</span>
+            <span className="flex min-w-0 items-center gap-2 rounded-lg border border-gray-200 bg-white px-2.5 text-gray-500 shadow-sm focus-within:border-primary-400 focus-within:ring-2 focus-within:ring-primary-100">
+              <Layers size={15} className="shrink-0" aria-hidden="true" />
+              <select aria-label="Group conversations" value={groupBy} onChange={(event) => setGroupBy(event.target.value as GroupBy)} className="min-w-0 flex-1 appearance-none bg-transparent py-2.5 text-xs font-medium text-gray-700 outline-none">
+              <option value="none">No group</option>
+              <option value="provider">App</option>
+              <option value="account">Account</option>
+              <option value="priority">Smart priority</option>
+              </select>
+              <ChevronDown size={14} className="shrink-0" aria-hidden="true" />
+            </span>
+          </label>
         </div>
       </div>
 
@@ -191,7 +260,10 @@ export default function ConversationList() {
             </p>
           </div>
         ) : (
-          searchedConversations.map((conversation) => (
+          groupedConversations.map(([groupName, groupItems]) => (
+            <section key={groupName || 'all'}>
+            {groupBy !== 'none' && <h3 className="sticky top-0 z-[1] border-b border-gray-100 bg-gray-50 px-4 py-2 text-xs font-semibold uppercase tracking-wide text-gray-600">{groupName} <span className="font-normal">({groupItems.length})</span></h3>}
+            {groupItems.map((conversation) => (
           <button
             key={conversation.id}
             onClick={() => handleSelectConversation(conversation.id)}
@@ -221,23 +293,24 @@ export default function ConversationList() {
                 </div>
                 
                 <p className="text-sm text-gray-600 truncate mb-1">
-                  {conversation.lastMessagePreview || 'No messages yet'}
+                  {getPreviewText(conversation.lastMessagePreview, conversation.connectedAccount.provider)}
                 </p>
 
                 <div className="flex items-center justify-between">
                   <span className={`provider-badge ${conversation.connectedAccount.provider === 'gmail' ? 'provider-badge-gmail' : 'provider-badge-telegram'}`}>
                     {conversation.connectedAccount.provider === 'gmail' ? 'Gmail' : 'Telegram'}
                   </span>
-                  {conversation.unreadCount > 0 && (
-                    <span className="px-2 py-0.5 bg-primary-600 text-white text-xs font-medium rounded-full">
-                      {conversation.unreadCount}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {getPriority(conversation) !== 'Normal' && <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${getPriority(conversation) === 'Urgent' ? 'bg-red-100 text-red-700' : getPriority(conversation) === 'Priority' ? 'bg-violet-100 text-violet-700' : 'bg-amber-100 text-amber-800'}`}>{getPriority(conversation)}</span>}
+                    {conversation.unreadCount > 0 && <span className="px-2 py-0.5 bg-primary-600 text-white text-xs font-medium rounded-full">{conversation.unreadCount}</span>}
+                  </div>
                 </div>
               </div>
             </div>
           </button>
-        ))
+        ))}
+            </section>
+          ))
         )}
       </div>
     </div>

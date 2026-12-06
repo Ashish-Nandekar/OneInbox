@@ -37,12 +37,22 @@ export interface UnifiedConversation {
 export interface OutgoingMessage {
   content: string;
   replyToMessageId?: string;
+  attachments?: OutgoingAttachment[];
+}
+
+export interface OutgoingAttachment {
+  filename: string;
+  mimeType: string;
+  size: number;
+  buffer: Buffer;
 }
 
 export interface ConnectedAccountResult {
   displayName: string;
   externalAccountId: string;
   encryptedCredential: string;
+  sessionString?: string;
+  phoneNumber?: string;
 }
 
 export interface SyncResult {

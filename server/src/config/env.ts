@@ -26,6 +26,16 @@ export const config = {
     redirectUri: process.env.GOOGLE_REDIRECT_URI!,
   },
   
+  telegram: {
+    apiId: parseInt(process.env.TELEGRAM_API_ID || '0', 10),
+    apiHash: process.env.TELEGRAM_API_HASH!,
+  },
+
+  gemini: {
+    apiKey: process.env.GEMINI_API_KEY || '',
+    model: process.env.GEMINI_MODEL || 'gemini-3.6-flash',
+  },
+  
   urls: {
     client: process.env.CLIENT_URL || 'http://localhost:5174',
     server: process.env.SERVER_URL || 'http://localhost:3000',
@@ -44,6 +54,8 @@ const required = [
   'ENCRYPTION_KEY',
   'GOOGLE_CLIENT_ID',
   'GOOGLE_CLIENT_SECRET',
+  'TELEGRAM_API_ID',
+  'TELEGRAM_API_HASH',
 ];
 
 for (const key of required) {

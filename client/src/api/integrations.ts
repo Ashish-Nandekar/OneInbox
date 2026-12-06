@@ -16,10 +16,26 @@ export const integrationsApi = {
     return response.data.data.authUrl;
   },
 
-  connectTelegram: async (botToken: string) => {
-    const response = await apiClient.post<{ success: boolean; data: ConnectedAccount }>('/integrations/telegram', {
-      botToken,
+  // Telegram MTProto - Step 1: Send verification code
+  initiateTelegramAuth: async (phoneNumber: string) => {
+    const response = await apiClient.post<{
+      success: boolean;
+      data: { phoneCodeHash: string; tempSessionId: string; message: string };
+    }>('/integrations/telegram/initiate', {
+      phoneNumber,
     });
+    return response.data.data;
+  },
+
+  // Telegram MTProto - Step 2: Verify code and complete auth
+  verifyTelegramCode: async (tempSessionId: string, code: string) => {
+    const response = await apiClient.post<{ success: boolean; data: ConnectedAccount }>(
+      '/integrations/telegram/verify',
+      {
+        tempSessionId,
+        code,
+      }
+    );
     return response.data.data;
   },
 

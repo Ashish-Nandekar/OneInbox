@@ -54,4 +54,14 @@ export interface MessagingProvider {
    * Validate provider-specific credentials
    */
   validateCredentials(credentials: string): Promise<boolean>;
+
+  /**
+   * Initiate phone-based authentication (optional, for MTProto providers)
+   */
+  initiatePhoneAuth?(phoneNumber: string): Promise<{ phoneCodeHash: string; tempSessionId: string }>;
+
+  /**
+   * Verify phone authentication code (optional, for MTProto providers)
+   */
+  verifyCode?(tempSessionId: string, code: string): Promise<ConnectedAccountResult>;
 }

@@ -167,6 +167,46 @@
   margin: 0.25em 0;
 }
 
+.gmail-message-body {
+  color: #202124;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.gmail-message-body > * {
+  max-width: 100%;
+}
+
+.gmail-message-body img {
+  display: inline-block;
+  max-width: 100% !important;
+  height: auto !important;
+  object-fit: contain;
+}
+
+.gmail-message-body table {
+  display: block;
+  width: max-content;
+  max-width: 100% !important;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.gmail-message-body th,
+.gmail-message-body td {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.gmail-message-body pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .gmail-content table {
   border-collapse: collapse;
   width: 100%;

@@ -1,0 +1,1 @@
+ALTER TABLE "conversations" ADD COLUMN IF NOT EXISTS "isPriority" BOOLEAN NOT NULL DEFAULT false;

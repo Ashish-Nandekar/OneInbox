@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { AlertCircle, X, RefreshCw } from 'lucide-react';
 import { useSocketEvent } from '../hooks/useSocket';
 import { integrationsApi } from '../api/integrations';
@@ -11,6 +12,7 @@ interface ReconnectionEvent {
 }
 
 export default function ReconnectionBanner() {
+  const navigate = useNavigate();
   const [reconnectionNeeded, setReconnectionNeeded] = useState<ReconnectionEvent | null>(null);
 
   useSocketEvent('account:needs_reconnection', (data: ReconnectionEvent) => {
@@ -26,11 +28,8 @@ export default function ReconnectionBanner() {
         const authUrl = await integrationsApi.getGmailAuthUrl();
         window.location.href = authUrl;
       } else if (reconnectionNeeded.provider === 'telegram') {
-        const botToken = prompt('Enter your Telegram Bot Token (from @BotFather):');
-        if (botToken) {
-          await integrationsApi.connectTelegram(botToken);
-          setReconnectionNeeded(null);
-        }
+        setReconnectionNeeded(null);
+        navigate('/app/settings');
       }
     } catch (error) {
       console.error('Reconnection failed:', error);

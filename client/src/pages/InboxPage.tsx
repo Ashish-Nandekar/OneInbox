@@ -5,6 +5,8 @@ import SettingsPage from './SettingsPage';
 import ProviderPage from './ProviderPage';
 import NotificationsPage from './NotificationsPage';
 import SearchPage from './SearchPage';
+import FollowUpsPage from './FollowUpsPage';
+import IntegrationsPage from './IntegrationsPage';
 import { useSocket } from '../hooks/useSocket';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { useEffect } from 'react';
@@ -48,6 +50,8 @@ export default function InboxPage() {
         <Route path="/provider/:provider" element={<ProviderPage />} />
         <Route path="/search" element={<SearchPage />} />
         <Route path="/notifications" element={<NotificationsPage />} />
+        <Route path="/follow-ups" element={<FollowUpsPage />} />
+        <Route path="/integrations" element={<IntegrationsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Routes></ErrorBoundary>
     </InboxLayout>

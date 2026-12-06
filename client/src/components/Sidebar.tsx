@@ -1,5 +1,5 @@
-import { Link, useLocation } from 'react-router-dom';
-import { Mail, MessageCircle, Settings, LogOut, Menu, Plus, Instagram, Search, Bell } from 'lucide-react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Mail, MessageCircle, Settings, LogOut, Menu, Plus, Instagram, Search, Bell, AlarmClock, Blocks } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useAuthStore } from '../stores/authStore';
 import { useAppStore } from '../stores/appStore';
@@ -14,6 +14,7 @@ const WhatsAppIcon = ({ size = 16 }: { size?: number }) => (
 
 export default function Sidebar() {
   const location = useLocation();
+  const navigate = useNavigate();
   const user = useAuthStore((state) => state.user);
   const clearAuth = useAuthStore((state) => state.clearAuth);
   const toggleSidebar = useAppStore((state) => state.toggleSidebar);
@@ -27,8 +28,8 @@ export default function Sidebar() {
     retryDelay: 1000, // Wait 1 second between retries
   });
 
-  const hasGmail = accounts.some((acc) => acc.provider === 'gmail');
-  const hasTelegram = accounts.some((acc) => acc.provider === 'telegram');
+  const hasGmail = accounts.some((acc) => acc.provider === 'gmail' && acc.status === 'connected');
+  const hasTelegram = accounts.some((acc) => acc.provider === 'telegram' && acc.status === 'connected');
   const hasWhatsApp = false; // Placeholder
   const hasInstagram = false; // Placeholder
 
@@ -46,21 +47,7 @@ export default function Sidebar() {
     }
   };
 
-  const handleConnectTelegram = () => {
-    const botToken = prompt('Enter your Telegram Bot Token (from @BotFather):');
-    if (botToken) {
-      integrationsApi
-        .connectTelegram(botToken)
-        .then(() => {
-          alert('Telegram bot connected successfully!');
-          window.location.reload();
-        })
-        .catch((error) => {
-          console.error('Failed to connect Telegram:', error);
-          alert('Failed to connect Telegram. Please check your bot token.');
-        });
-    }
-  };
+  const handleConnectTelegram = () => navigate('/app/settings');
 
   const isActive = (path: string) => {
     return location.pathname === `/app${path}`;
@@ -120,6 +107,26 @@ export default function Sidebar() {
           >
             <Bell size={18} />
             <span>Notifications</span>
+          </Link>
+
+          <Link
+            to="/app/follow-ups"
+            className={`flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+              isActive('/follow-ups') ? 'bg-primary-50 text-primary-700' : 'text-gray-700 hover:bg-gray-50'
+            }`}
+          >
+            <AlarmClock size={18} />
+            <span>Follow-ups</span>
+          </Link>
+
+          <Link
+            to="/app/integrations"
+            className={`flex items-center space-x-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+              isActive('/integrations') ? 'bg-primary-50 text-primary-700' : 'text-gray-700 hover:bg-gray-50'
+            }`}
+          >
+            <Blocks size={18} />
+            <span>Integrations</span>
           </Link>
 
           <Link

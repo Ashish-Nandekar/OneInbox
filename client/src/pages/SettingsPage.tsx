@@ -1,12 +1,15 @@
 ﻿import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Mail, MessageCircle, Trash2, Plus } from 'lucide-react';
+import { useState } from 'react';
 import { integrationsApi } from '../api/integrations';
 import { useAuthStore } from '../stores/authStore';
 import { showSuccessNotification, showErrorNotification } from '../utils/notifications';
+import TelegramAuthModal from '../components/TelegramAuthModal';
 
 export default function SettingsPage() {
   const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
+  const [isTelegramModalOpen, setIsTelegramModalOpen] = useState(false);
 
   const { data: accounts = [], isLoading } = useQuery({
     queryKey: ['accounts'],
@@ -29,24 +32,17 @@ export default function SettingsPage() {
     try {
       const authUrl = await integrationsApi.getGmailAuthUrl();
       window.location.href = authUrl;
-    } catch (error) {
+    } catch {
       showErrorNotification('Failed to connect Gmail. Please try again.');
     }
   };
 
   const handleConnectTelegram = () => {
-    const botToken = prompt('Enter your Telegram Bot Token (from @BotFather):');
-    if (botToken) {
-      integrationsApi
-        .connectTelegram(botToken)
-        .then(() => {
-          queryClient.invalidateQueries({ queryKey: ['accounts'] });
-          showSuccessNotification('Telegram bot connected successfully!');
-        })
-        .catch(() => {
-          showErrorNotification('Failed to connect Telegram. Please check your bot token.');
-        });
-    }
+    setIsTelegramModalOpen(true);
+  };
+
+  const handleTelegramAuthSuccess = () => {
+    queryClient.invalidateQueries({ queryKey: ['accounts'] });
   };
 
   const handleDisconnect = (id: string, displayName: string) => {
@@ -166,10 +162,15 @@ export default function SettingsPage() {
                               <MessageCircle size={18} className="text-blue-600" />
                             </div>
                             <div>
-                              <p className="text-sm font-medium text-gray-900">@{account.displayName}</p>
+                              <p className="text-sm font-medium text-gray-900">{account.displayName}</p>
                               <span className="inline-block mt-1 px-2 py-0.5 bg-blue-100 text-blue-700 text-xs font-medium rounded">
                                 Telegram
                               </span>
+                              {account.status !== 'connected' && (
+                                <p className="mt-1 text-xs text-amber-700">
+                                  Reconnect this personal Telegram account to send messages.
+                                </p>
+                              )}
                             </div>
                           </div>
                           <button
@@ -183,7 +184,7 @@ export default function SettingsPage() {
                         </div>
                       ))}
                     {accounts.filter((a) => a.provider === 'telegram').length === 0 && (
-                      <p className="text-sm text-gray-500 italic">No Telegram bots connected</p>
+                      <p className="text-sm text-gray-500 italic">No Telegram accounts connected</p>
                     )}
                   </div>
                 </div>
@@ -201,6 +202,13 @@ export default function SettingsPage() {
           </div>
         </div>
       </div>
+
+      {/* Telegram Auth Modal */}
+      <TelegramAuthModal
+        isOpen={isTelegramModalOpen}
+        onClose={() => setIsTelegramModalOpen(false)}
+        onSuccess={handleTelegramAuthSuccess}
+      />
     </div>
   );
 }

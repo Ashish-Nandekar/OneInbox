@@ -39,7 +39,6 @@ Thumbs.db
 *.db-journal
 
 # Prisma
-prisma/migrations/
 
 # Documentation (keep only README.md)
 *.md

@@ -56,7 +56,7 @@ export default function ProviderPage() {
           name: 'Telegram',
           icon: <MessageCircle size={24} />,
           color: 'blue',
-          description: 'Manage your Telegram bot messages',
+          description: 'Manage your personal Telegram conversations',
         };
       case 'whatsapp':
         return {
@@ -100,7 +100,7 @@ export default function ProviderPage() {
     if (confirm(`Mark all ${totalUnread} messages as read?`)) {
       try {
         await markAllReadMutation.mutateAsync();
-      } catch (error) {
+      } catch {
         alert('Failed to mark messages as read');
       }
     }

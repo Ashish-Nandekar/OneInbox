@@ -19,6 +19,17 @@ interface SearchResponse {
   results: SearchResult[];
 }
 
+export interface ConversationBrief {
+  summary: string;
+  keyPoints: string[];
+  decisions: string[];
+  actionItems: Array<{ task: string; owner: string; due: string }>;
+  openQuestions: string[];
+  suggestedFollowUp: string;
+  replyDraft: string;
+  replySuggestions: Array<{ tone: string; content: string }>;
+}
+
 export const conversationsApi = {
   getConversations: async () => {
     const response = await apiClient.get<{ success: boolean; data: Conversation[] }>('/conversations');
@@ -35,15 +46,45 @@ export const conversationsApi = {
     return response.data.data;
   },
 
-  sendMessage: async (conversationId: string, content: string) => {
-    const response = await apiClient.post<{ success: boolean; data: Message }>(`/conversations/${conversationId}/messages`, {
-      content,
+  createAiBrief: async (conversationId: string) => {
+    const response = await apiClient.post<{ success: boolean; data: ConversationBrief }>(
+      `/conversations/${conversationId}/ai-brief`,
+      undefined,
+      { timeout: 130000 }
+    );
+    return response.data.data;
+  },
+
+  sendMessage: async (conversationId: string, content: string, files: File[] = []) => {
+    const body = new FormData();
+    body.append('content', content);
+    files.forEach((file) => body.append('attachments', file));
+    const response = await apiClient.post<{ success: boolean; data: Message }>(`/conversations/${conversationId}/messages`, body, {
+      // Let the browser set the multipart boundary. A manually supplied header
+      // can omit the boundary Multer needs to parse the selected files.
+      headers: { 'Content-Type': undefined },
+      timeout: 120000,
     });
     return response.data.data;
   },
 
   markAsRead: async (conversationId: string) => {
     await apiClient.patch(`/conversations/${conversationId}/read`);
+  },
+
+  getFollowUps: async () => {
+    const response = await apiClient.get<{ success: boolean; data: Conversation[] }>('/conversations/follow-ups');
+    return response.data.data;
+  },
+
+  setFollowUp: async (conversationId: string, dueAt: string | null, note?: string) => {
+    const response = await apiClient.patch(`/conversations/${conversationId}/follow-up`, { dueAt, note });
+    return response.data.data;
+  },
+
+  setPriority: async (conversationId: string, isPriority: boolean) => {
+    const response = await apiClient.patch(`/conversations/${conversationId}/priority`, { isPriority });
+    return response.data.data as { id: string; isPriority: boolean };
   },
 
   deleteConversation: async (conversationId: string) => {
@@ -76,8 +117,18 @@ export const conversationsApi = {
     to: string;
     subject?: string;
     content: string;
+    files?: File[];
   }) => {
-    const response = await apiClient.post('/conversations/compose', data);
+    const body = new FormData();
+    body.append('accountId', data.accountId);
+    body.append('to', data.to);
+    body.append('subject', data.subject || '');
+    body.append('content', data.content);
+    (data.files || []).forEach((file) => body.append('attachments', file));
+    const response = await apiClient.post('/conversations/compose', body, {
+      headers: { 'Content-Type': undefined },
+      timeout: 120000,
+    });
     return response.data;
   },
 };

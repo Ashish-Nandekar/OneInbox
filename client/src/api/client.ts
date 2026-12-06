@@ -29,9 +29,14 @@ let rateLimitNotificationShown = false;
 apiClient.interceptors.response.use(
   (response) => response,
   async (error: AxiosError<any>) => {
+    const isAiBriefRequest = error.config?.url?.includes('/ai-brief') || false;
+
     // Network error
     if (!error.response) {
       console.error('Network Error:', error.message);
+
+      // The AI brief dialog presents these errors inline with its retry action.
+      if (isAiBriefRequest) return Promise.reject(error);
       
       if (error.code === 'ECONNABORTED') {
         showErrorNotification('Request timeout. The server is taking too long to respond.');
@@ -48,6 +53,9 @@ apiClient.interceptors.response.use(
     const status = error.response?.status;
     const errorData = error.response?.data;
     const errorMessage = errorData?.error?.message || errorData?.message;
+
+    // Keep AI errors in the dialog instead of showing a duplicate toast.
+    if (isAiBriefRequest) return Promise.reject(error);
     
     if (status === 401) {
       // Only logout on authentication errors
@@ -93,8 +101,13 @@ apiClient.interceptors.response.use(
       showErrorNotification(errorMessage || 'Validation error. Please check your input.');
     } else if (status >= 500) {
       console.error('Server error:', error.response?.data);
+      const contentType = error.response.headers['content-type'];
+      const proxyReturnedHtml = typeof errorData === 'string' ||
+        (typeof contentType === 'string' && contentType.includes('text/html'));
       showErrorNotification(
-        errorMessage || 'Server error. Our team has been notified. Please try again later.'
+        errorMessage || (proxyReturnedHtml
+          ? 'The API server could not be reached. Start the backend and database, then try again.'
+          : 'The server could not finish this request. Check the backend terminal for the error details.')
       );
     } else {
       // Generic error

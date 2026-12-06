@@ -15,7 +15,9 @@ router.get('/gmail/auth', integrationsController.gmailAuth.bind(integrationsCont
 router.post('/gmail/sync/:accountId', integrationsController.syncGmail.bind(integrationsController));
 
 // Telegram routes
-router.post('/telegram', integrationsController.telegramConnect.bind(integrationsController));
+router.post('/telegram/initiate', integrationsController.telegramInitiateAuth.bind(integrationsController));
+router.post('/telegram/verify', integrationsController.telegramVerifyCode.bind(integrationsController));
+router.post('/telegram', integrationsController.telegramConnect.bind(integrationsController)); // Legacy bot token method
 
 // General account routes
 router.get('/accounts', integrationsController.getAccounts.bind(integrationsController));

@@ -134,13 +134,13 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
 });
 
-// Routes (with message rate limiting)
+// Apply message limits before the router so the handler runs before any route.
+app.post('/api/conversations/:id/messages', messageLimiter);
+
+// Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/integrations', integrationsRoutes);
 app.use('/api/conversations', conversationsRoutes);
-
-// Apply message rate limiter to send message endpoint
-app.use('/api/conversations/:id/messages', messageLimiter);
 
 // 404 handler
 app.use((req, res) => {

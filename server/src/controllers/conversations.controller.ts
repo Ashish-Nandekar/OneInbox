@@ -4,12 +4,135 @@ import { prisma } from '../utils/db';
 import { providerManager } from '../providers/ProviderManager';
 import { MessageDirection, MessageStatus } from '@prisma/client';
 import { io } from '../app';
+import { MAX_TOTAL_ATTACHMENT_SIZE } from '../middleware/attachments';
+import { OutgoingAttachment } from '../types';
+import { ConversationBriefError, generateConversationBrief } from '../services/conversationBrief.service';
+import { decrypt } from '../utils/crypto';
 
 const sendMessageSchema = z.object({
-  content: z.string().min(1, 'Message content is required'),
+  content: z.string().max(10000).default(''),
 });
 
+const followUpSchema = z.object({
+  dueAt: z.string().datetime().nullable(),
+  note: z.string().max(500).optional(),
+});
+const prioritySchema = z.object({ isPriority: z.boolean() });
+
+class AttachmentValidationError extends Error {}
+
+function getAttachments(req: Request): OutgoingAttachment[] {
+  const files = (req.files || []) as Express.Multer.File[];
+  const totalSize = files.reduce((total, file) => total + file.size, 0);
+  if (totalSize > MAX_TOTAL_ATTACHMENT_SIZE) {
+    throw new AttachmentValidationError('Attachments must total 20 MB or less.');
+  }
+  return files.map((file) => ({
+    filename: file.originalname,
+    mimeType: file.mimetype,
+    size: file.size,
+    buffer: file.buffer,
+  }));
+}
+
+async function attachConversationPriority<T extends { id: string }>(conversations: T[], userId: string) {
+  if (conversations.length === 0) return conversations.map((conversation) => ({ ...conversation, isPriority: false }));
+  try {
+    const priorityRows = await prisma.$queryRaw<Array<{ id: string; isPriority: boolean }>>`
+      SELECT "id", "isPriority" FROM "conversations" WHERE "userId" = ${userId}
+    `;
+    const priorities = new Map(priorityRows.map((row) => [row.id, row.isPriority]));
+    return conversations.map((conversation) => ({ ...conversation, isPriority: priorities.get(conversation.id) || false }));
+  } catch (error) {
+    const databaseError = error as { code?: string; meta?: { code?: string } };
+    if (databaseError.code === 'P2010' && databaseError.meta?.code === '42703') {
+      console.warn('Conversation priority column is missing; run the latest Prisma migration.');
+      return conversations.map((conversation) => ({ ...conversation, isPriority: false }));
+    }
+    throw error;
+  }
+}
+
 export class ConversationsController {
+  async createAiBrief(req: Request, res: Response) {
+    try {
+      const brief = await generateConversationBrief(req.user!.id, req.params.id);
+      res.json({ success: true, data: brief });
+    } catch (error) {
+      if (error instanceof ConversationBriefError) {
+        return res.status(error.statusCode).json({ success: false, error: { code: 'AI_BRIEF_FAILED', message: error.message } });
+      }
+      console.error('AI conversation brief error:', error);
+      res.status(500).json({ success: false, error: { code: 'AI_BRIEF_FAILED', message: 'Failed to create conversation brief.' } });
+    }
+  }
+
+  async getFollowUps(req: Request, res: Response) {
+    try {
+      const conversations = await prisma.conversation.findMany({
+        where: { userId: req.user!.id, followUpAt: { not: null } },
+        include: { connectedAccount: { select: { provider: true, displayName: true } } },
+        orderBy: { followUpAt: 'asc' },
+      });
+      res.json({ success: true, data: await attachConversationPriority(conversations, req.user!.id) });
+    } catch (error) {
+      console.error('Get follow-ups error:', error);
+      res.status(500).json({ success: false, error: { code: 'FETCH_FAILED', message: 'Failed to fetch follow-ups' } });
+    }
+  }
+
+  async setFollowUp(req: Request, res: Response) {
+    try {
+      const { dueAt, note } = followUpSchema.parse(req.body);
+      const existing = await prisma.conversation.findFirst({
+        where: { id: req.params.id, userId: req.user!.id },
+        select: { id: true },
+      });
+      if (!existing) {
+        return res.status(404).json({ success: false, error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found' } });
+      }
+      const conversation = await prisma.conversation.update({
+        where: { id: existing.id },
+        data: {
+          followUpAt: dueAt ? new Date(dueAt) : null,
+          followUpNote: dueAt ? (note?.trim() || null) : null,
+        },
+      });
+      io.to(`user:${req.user!.id}`).emit('conversation:follow-up-updated', { conversationId: conversation.id });
+      res.json({ success: true, data: { id: conversation.id, followUpAt: conversation.followUpAt, followUpNote: conversation.followUpNote } });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: error.errors[0].message } });
+      }
+      console.error('Set follow-up error:', error);
+      res.status(500).json({ success: false, error: { code: 'UPDATE_FAILED', message: 'Failed to update follow-up' } });
+    }
+  }
+
+  async setPriority(req: Request, res: Response) {
+    try {
+      const { isPriority } = prioritySchema.parse(req.body);
+      const existing = await prisma.conversation.findFirst({
+        where: { id: req.params.id, userId: req.user!.id },
+        select: { id: true },
+      });
+      if (!existing) {
+        return res.status(404).json({ success: false, error: { code: 'CONVERSATION_NOT_FOUND', message: 'Conversation not found' } });
+      }
+      await prisma.$executeRaw`
+        UPDATE "conversations" SET "isPriority" = ${isPriority} WHERE "id" = ${existing.id} AND "userId" = ${req.user!.id}
+      `;
+      io.to(`user:${req.user!.id}`).emit('conversation:priority-updated', { conversationId: existing.id, isPriority });
+      res.json({ success: true, data: { id: existing.id, isPriority } });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: error.errors[0].message } });
+      }
+      console.error('Set priority error:', error);
+      res.status(500).json({ success: false, error: { code: 'UPDATE_FAILED', message: 'Failed to update conversation priority' } });
+    }
+  }
+
   // Get all conversations for the user
   async getConversations(req: Request, res: Response) {
     try {
@@ -32,7 +155,7 @@ export class ConversationsController {
 
       res.json({
         success: true,
-        data: conversations,
+        data: await attachConversationPriority(conversations, userId),
       });
     } catch (error) {
       console.error('Get conversations error:', error);
@@ -79,7 +202,7 @@ export class ConversationsController {
 
       res.json({
         success: true,
-        data: conversation,
+        data: (await attachConversationPriority([conversation], userId))[0],
       });
     } catch (error) {
       console.error('Get conversation error:', error);
@@ -148,6 +271,10 @@ export class ConversationsController {
       const { id } = req.params;
       const userId = req.user!.id;
       const { content } = sendMessageSchema.parse(req.body);
+      const attachments = getAttachments(req);
+      if (!content.trim() && attachments.length === 0) {
+        return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Add a message or an attachment.' } });
+      }
 
       // Get conversation with account info
       const conversation = await prisma.conversation.findFirst({
@@ -182,6 +309,7 @@ export class ConversationsController {
           direction: MessageDirection.outgoing,
           status: MessageStatus.pending,
           timestamp: new Date(),
+          metadata: attachments.length ? { attachments: attachments.map(({ filename, mimeType, size }) => ({ filename, mimeType, size })) } : undefined,
         },
       });
 
@@ -210,7 +338,7 @@ export class ConversationsController {
             createdAt: conversation.createdAt,
             updatedAt: conversation.updatedAt,
           },
-          { content },
+          { content, attachments },
           userId
         );
 
@@ -228,7 +356,7 @@ export class ConversationsController {
         await prisma.conversation.update({
           where: { id },
           data: {
-            lastMessagePreview: content.substring(0, 100),
+            lastMessagePreview: (content || attachments.map((file) => file.filename).join(', ')).substring(0, 100),
             lastActivityAt: result.timestamp,
           },
         });
@@ -261,6 +389,9 @@ export class ConversationsController {
         throw error;
       }
     } catch (error) {
+      if (error instanceof AttachmentValidationError) {
+        return res.status(400).json({ success: false, error: { code: 'UPLOAD_FAILED', message: error.message } });
+      }
       if (error instanceof z.ZodError) {
         return res.status(400).json({
           success: false,
@@ -537,9 +668,10 @@ export class ConversationsController {
     try {
       const userId = req.user!.id;
       const { accountId, to, subject, content } = req.body;
+      const attachments = getAttachments(req);
 
       // Validate input
-      if (!accountId || !to || !content) {
+      if (!accountId || !to || (!content?.trim() && attachments.length === 0)) {
         return res.status(400).json({
           success: false,
           error: {
@@ -576,7 +708,7 @@ export class ConversationsController {
         try {
           const result = await (messagingProvider as any).sendNewEmail(
             account,
-            { to, subject, content },
+            { to, subject, content: content || '', attachments },
             userId
           );
 
@@ -600,10 +732,28 @@ export class ConversationsController {
 
       // For Telegram, check if sendNewMessage method exists
       if (account.provider === 'telegram' && 'sendNewMessage' in messagingProvider) {
+        // Older bot-token accounts have no MTProto session, so they cannot be
+        // used by the current personal-account Telegram provider.
+        let hasTelegramSession = false;
+        try {
+          const telegramCredentials = JSON.parse(decrypt(account.encryptedCredential)) as { sessionString?: unknown };
+          hasTelegramSession = typeof telegramCredentials.sessionString === 'string' && telegramCredentials.sessionString.length > 0;
+        } catch {
+          // Legacy bot-token credentials are encrypted too, but do not contain an MTProto session.
+        }
+        if (!hasTelegramSession) {
+          return res.status(409).json({
+            success: false,
+            error: {
+              code: 'TELEGRAM_RECONNECT_REQUIRED',
+              message: 'This Telegram connection uses the retired bot-token setup. Reconnect your personal Telegram account in Settings before sending.',
+            },
+          });
+        }
         try {
           const result = await (messagingProvider as any).sendNewMessage(
             account,
-            { chatId: to, content },
+            { chatId: to, content: content || '', attachments },
             userId
           );
 
@@ -633,6 +783,9 @@ export class ConversationsController {
         },
       });
     } catch (error: any) {
+      if (error instanceof AttachmentValidationError) {
+        return res.status(400).json({ success: false, error: { code: 'UPLOAD_FAILED', message: error.message } });
+      }
       console.error('❌ Compose message error:', error);
       res.status(500).json({
         success: false,

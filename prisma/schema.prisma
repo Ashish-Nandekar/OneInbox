@@ -40,6 +40,9 @@ model ConnectedAccount {
   externalAccountId  String
   encryptedCredential String       @db.Text
   status             AccountStatus @default(connected)
+  // Legacy database column is cleared by migration; new sessions live in encryptedCredential.
+  sessionString      String?        @db.Text
+  phoneNumber        String?
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
 
@@ -62,6 +65,9 @@ model Conversation {
   lastMessagePreview     String?
   lastActivityAt         DateTime @default(now())
   unreadCount            Int      @default(0)
+  isPriority             Boolean  @default(false)
+  followUpAt             DateTime?
+  followUpNote           String?  @db.Text
   createdAt              DateTime @default(now())
   updatedAt              DateTime @updatedAt
 
@@ -73,6 +79,7 @@ model Conversation {
   @@index([userId])
   @@index([connectedAccountId])
   @@index([lastActivityAt])
+  @@index([userId, followUpAt])
   @@map("conversations")
 }
 

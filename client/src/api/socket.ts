@@ -15,7 +15,7 @@ export function connectSocket() {
     return null;
   }
 
-  socket = io('http://localhost:3000', {
+  socket = io(import.meta.env.VITE_SOCKET_URL || window.location.origin, {
     auth: {
       token,
     },

@@ -1,4 +1,7 @@
-import { Telegraf } from 'telegraf';
+import { TelegramClient } from 'telegram';
+import { CustomFile } from 'telegram/client/uploads';
+import { StringSession } from 'telegram/sessions';
+import { Api } from 'telegram/tl';
 import { Provider, ConnectedAccount, MessageStatus } from '@prisma/client';
 import { MessagingProvider } from '../MessagingProvider';
 import {
@@ -8,66 +11,332 @@ import {
   ConnectedAccountResult,
   SyncResult,
   SendMessageResult,
+  OutgoingAttachment,
 } from '../../types';
-import { decrypt } from '../../utils/crypto';
+import { decrypt, encrypt } from '../../utils/crypto';
 import { prisma } from '../../utils/db';
+import { config } from '../../config/env';
 
 interface TelegramCredentials {
-  botToken: string;
+  phoneNumber: string;
+  sessionString: string;
 }
+
+interface TelegramAuthState {
+  phoneNumber: string;
+  phoneCodeHash?: string;
+  tempSessionString?: string;
+}
+
+async function sendTelegramMessage(
+  client: TelegramClient,
+  peer: Parameters<TelegramClient['sendMessage']>[0],
+  content: string,
+  attachments: OutgoingAttachment[] = []
+) {
+  if (attachments.length === 0) {
+    return client.sendMessage(peer, { message: content });
+  }
+  let lastSent: Awaited<ReturnType<TelegramClient['sendFile']>> | undefined;
+  for (const [index, attachment] of attachments.entries()) {
+    const filename = attachment.filename.replace(/[\\/\r\n]/g, '_');
+    const mimeType = /^[\w.+-]+\/[\w.+-]+$/.test(attachment.mimeType) ? attachment.mimeType : 'application/octet-stream';
+    lastSent = await client.sendFile(peer, {
+      file: new CustomFile(filename, attachment.size, '', attachment.buffer),
+      caption: index === 0 ? content : undefined,
+      forceDocument: !mimeType.startsWith('image/'),
+    });
+  }
+  return lastSent!;
+}
+
+// In-memory storage for pending auth sessions
+const pendingAuthSessions = new Map<string, TelegramAuthState>();
 
 export class TelegramProvider implements MessagingProvider {
   readonly providerType = Provider.telegram;
 
-  private getBot(credentials: TelegramCredentials) {
-    return new Telegraf(credentials.botToken);
+  private getClient(sessionString: string = ''): TelegramClient {
+    const session = new StringSession(sessionString);
+    return new TelegramClient(
+      session,
+      config.telegram.apiId,
+      config.telegram.apiHash,
+      {
+        connectionRetries: 5,
+      }
+    );
   }
 
-  async connectAccount(config: unknown): Promise<ConnectedAccountResult> {
-    if (typeof config !== 'object' || config === null || !('botToken' in config)) {
-      throw new Error('Invalid Telegram configuration');
-    }
+  /**
+   * Step 1: Initiate phone number authentication
+   */
+  async initiatePhoneAuth(phoneNumber: string): Promise<{ phoneCodeHash: string; tempSessionId: string }> {
+    const client = this.getClient();
 
-    const { botToken } = config as { botToken: string };
-
-    if (!botToken || typeof botToken !== 'string') {
-      throw new Error('Bot token is required');
-    }
-
-    // Validate bot token using getMe
-    const bot = new Telegraf(botToken);
-    
     try {
-      const me = await bot.telegram.getMe();
+      await client.connect();
+
+      const result = await client.sendCode(
+        {
+          apiId: config.telegram.apiId,
+          apiHash: config.telegram.apiHash,
+        },
+        phoneNumber
+      );
+
+      const tempSessionId = `temp_${Date.now()}_${Math.random().toString(36).substring(7)}`;
+      const sessionString = client.session.save() as unknown as string;
+
+      // Store the pending auth session
+      pendingAuthSessions.set(tempSessionId, {
+        phoneNumber,
+        phoneCodeHash: result.phoneCodeHash,
+        tempSessionString: sessionString,
+      });
+
+      await client.disconnect();
+
+      return {
+        phoneCodeHash: result.phoneCodeHash,
+        tempSessionId,
+      };
+    } catch (error: any) {
+      console.error('Telegram phone auth initiation failed:', error);
+      throw new Error(`Failed to send verification code: ${error.message}`);
+    }
+  }
+
+  /**
+   * Step 2: Verify the code and complete authentication
+   */
+  async verifyCode(
+    tempSessionId: string,
+    code: string
+  ): Promise<ConnectedAccountResult> {
+    const authState = pendingAuthSessions.get(tempSessionId);
+
+    if (!authState) {
+      throw new Error('Invalid or expired session. Please restart authentication.');
+    }
+
+    const client = this.getClient(authState.tempSessionString);
+
+    try {
+      await client.connect();
+
+      // Sign in with the code
+      const result = await client.invoke(
+        new Api.auth.SignIn({
+          phoneNumber: authState.phoneNumber,
+          phoneCodeHash: authState.phoneCodeHash!,
+          phoneCode: code,
+        })
+      );
+
+      // Get user info
+      const me = await client.getMe();
+      
+      if (!me || !('id' in me)) {
+        throw new Error('Failed to get user information');
+      }
+
+      const userId = me.id.toString();
+      const displayName = 'firstName' in me && me.firstName
+        ? `${me.firstName}${('lastName' in me && me.lastName) ? ' ' + me.lastName : ''}`
+        : authState.phoneNumber;
+
+      // Save the session
+      const sessionString = client.session.save() as unknown as string;
+
+      await client.disconnect();
+
+      // Clean up pending session
+      pendingAuthSessions.delete(tempSessionId);
 
       const credentials: TelegramCredentials = {
-        botToken,
+        phoneNumber: authState.phoneNumber,
+        sessionString,
       };
 
       return {
-        displayName: me.username || me.first_name,
-        externalAccountId: me.id.toString(),
-        encryptedCredential: JSON.stringify(credentials),
+        displayName,
+        externalAccountId: userId,
+        encryptedCredential: encrypt(JSON.stringify(credentials)),
+        sessionString,
+        phoneNumber: authState.phoneNumber,
       };
-    } catch (error) {
-      console.error('Telegram bot validation failed:', error);
-      throw new Error('Invalid bot token');
+    } catch (error: any) {
+      console.error('Telegram code verification failed:', error);
+      
+      if (error.errorMessage === 'PHONE_CODE_INVALID') {
+        throw new Error('Invalid verification code. Please try again.');
+      } else if (error.errorMessage === 'PHONE_CODE_EXPIRED') {
+        pendingAuthSessions.delete(tempSessionId);
+        throw new Error('Verification code expired. Please restart authentication.');
+      } else if (error.errorMessage === 'SESSION_PASSWORD_NEEDED') {
+        throw new Error('Two-factor authentication is enabled. This is not yet supported.');
+      }
+      
+      throw new Error(`Verification failed: ${error.message}`);
     }
   }
 
+  async connectAccount(config: unknown): Promise<ConnectedAccountResult> {
+    throw new Error('Telegram bot-token connections are no longer supported. Connect a personal Telegram account with your phone number in Settings.');
+  }
+
   async disconnectAccount(account: ConnectedAccount): Promise<void> {
-    // No special cleanup needed for Telegram
-    console.log(`Disconnecting Telegram account: ${account.displayName}`);
+    try {
+      const credentials = JSON.parse(decrypt(account.encryptedCredential)) as TelegramCredentials;
+      const client = this.getClient(credentials.sessionString);
+      
+      await client.connect();
+      
+      // Log out from Telegram
+      await client.invoke(new Api.auth.LogOut());
+      
+      await client.disconnect();
+      
+      console.log(`Disconnected Telegram account: ${account.displayName}`);
+    } catch (error) {
+      console.error('Error disconnecting Telegram account:', error);
+      // Continue with disconnection even if logout fails
+    }
   }
 
   async sync(account: ConnectedAccount, userId: string): Promise<SyncResult> {
-    // Telegram sync is handled by the polling service
-    // This method is called for manual sync triggers
-    return {
-      conversationsCreated: 0,
-      conversationsUpdated: 0,
-      messagesCreated: 0,
-    };
+    const credentials = JSON.parse(decrypt(account.encryptedCredential)) as TelegramCredentials;
+    const client = this.getClient(credentials.sessionString);
+
+    try {
+      await client.connect();
+
+      let conversationsCreated = 0;
+      let conversationsUpdated = 0;
+      let messagesCreated = 0;
+
+      // Get all dialogs (conversations)
+      const dialogs = await client.getDialogs({ limit: 100 });
+
+      for (const dialog of dialogs) {
+        if (!dialog.isUser && !dialog.isGroup && !dialog.isChannel) {
+          continue; // Skip non-conversation entities
+        }
+
+        const peer = dialog.entity;
+        const externalConversationId = dialog.id!.toString();
+        
+        let title = dialog.title || 'Unknown';
+        let avatarUrl: string | null = null;
+
+        // Get conversation details
+        const existing = await prisma.conversation.findFirst({
+          where: {
+            userId,
+            connectedAccountId: account.id,
+            externalConversationId,
+          },
+        });
+
+        const lastMessage = dialog.message;
+        const lastMessagePreview = lastMessage?.message?.substring(0, 100) || '';
+        const lastActivityAt = lastMessage?.date ? new Date(lastMessage.date * 1000) : new Date();
+
+        if (existing) {
+          await prisma.conversation.update({
+            where: { id: existing.id },
+            data: {
+              title,
+              lastMessagePreview,
+              lastActivityAt,
+              unreadCount: dialog.unreadCount || 0,
+            },
+          });
+          conversationsUpdated++;
+        } else {
+          await prisma.conversation.create({
+            data: {
+              userId,
+              connectedAccountId: account.id,
+              externalConversationId,
+              title,
+              avatarUrl,
+              lastMessagePreview,
+              lastActivityAt,
+              unreadCount: dialog.unreadCount || 0,
+            },
+          });
+          conversationsCreated++;
+        }
+
+        // Fetch recent messages (last 20)
+        const messages = await client.getMessages(peer, { limit: 20 });
+
+        for (const msg of messages) {
+          if (!msg.message || !msg.id) continue;
+
+          const conversation = await prisma.conversation.findFirst({
+            where: {
+              userId,
+              connectedAccountId: account.id,
+              externalConversationId,
+            },
+          });
+
+          if (!conversation) continue;
+
+          const sender = await msg.getSender();
+          const senderId = msg.senderId?.toString() || 'unknown';
+          const senderName = sender && 'firstName' in sender
+            ? `${sender.firstName || ''}${sender.lastName ? ' ' + sender.lastName : ''}`
+            : 'Unknown';
+
+          const me = await client.getMe();
+          const isOutgoing = senderId === me.id.toString();
+
+          try {
+            await prisma.message.upsert({
+              where: {
+                conversationId_providerMessageId: {
+                  conversationId: conversation.id,
+                  providerMessageId: msg.id.toString(),
+                },
+              },
+              update: {},
+              create: {
+                conversationId: conversation.id,
+                providerMessageId: msg.id.toString(),
+                senderExternalId: senderId,
+                senderName,
+                senderUsername: sender && 'username' in sender ? sender.username : undefined,
+                content: msg.message || '(Media)',
+                type: 'text',
+                direction: isOutgoing ? 'outgoing' : 'incoming',
+                status: 'sent',
+                timestamp: new Date(msg.date * 1000),
+                metadata: {},
+              },
+            });
+            messagesCreated++;
+          } catch (error) {
+            // Message already exists, skip
+          }
+        }
+      }
+
+      await client.disconnect();
+
+      return {
+        conversationsCreated,
+        conversationsUpdated,
+        messagesCreated,
+      };
+    } catch (error: any) {
+      console.error('Telegram sync error:', error);
+      await client.disconnect();
+      throw new Error(`Sync failed: ${error.message}`);
+    }
   }
 
   async getConversations(account: ConnectedAccount, userId: string): Promise<UnifiedConversation[]> {
@@ -148,31 +417,38 @@ export class TelegramProvider implements MessagingProvider {
     userId: string
   ): Promise<SendMessageResult> {
     const credentials = JSON.parse(decrypt(account.encryptedCredential)) as TelegramCredentials;
-    const bot = this.getBot(credentials);
+    const client = this.getClient(credentials.sessionString);
 
     try {
-      const chatId = conversation.externalConversationId;
+      await client.connect();
 
-      const sentMessage = await bot.telegram.sendMessage(chatId, message.content);
+      const peer = await client.getEntity(conversation.externalConversationId);
+      const result = await sendTelegramMessage(client, peer, message.content, message.attachments);
+
+      await client.disconnect();
 
       return {
-        providerMessageId: sentMessage.message_id.toString(),
-        timestamp: new Date(sentMessage.date * 1000),
+        providerMessageId: result.id.toString(),
+        timestamp: new Date(result.date * 1000),
         status: MessageStatus.sent,
       };
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error sending Telegram message:', error);
-      throw new Error('Failed to send message');
+      await client.disconnect();
+      throw new Error(`Failed to send message: ${error.message}`);
     }
   }
 
   async validateCredentials(credentials: string): Promise<boolean> {
     try {
       const creds = JSON.parse(decrypt(credentials)) as TelegramCredentials;
-      const bot = this.getBot(creds);
+      const client = this.getClient(creds.sessionString);
       
-      await bot.telegram.getMe();
-      return true;
+      await client.connect();
+      const me = await client.getMe();
+      await client.disconnect();
+      
+      return !!me;
     } catch (error) {
       return false;
     }
@@ -180,7 +456,7 @@ export class TelegramProvider implements MessagingProvider {
 
   async sendNewMessage(
     account: ConnectedAccount,
-    message: { chatId: string; content: string },
+    message: { chatId: string; content: string; attachments?: OutgoingAttachment[] },
     userId: string
   ): Promise<{
     messageId: string;
@@ -188,22 +464,23 @@ export class TelegramProvider implements MessagingProvider {
     timestamp: Date;
   }> {
     const credentials = JSON.parse(decrypt(account.encryptedCredential)) as TelegramCredentials;
-    const bot = this.getBot(credentials);
+    const client = this.getClient(credentials.sessionString);
 
     try {
-      // Send the message
-      const sentMessage = await bot.telegram.sendMessage(message.chatId, message.content);
+      await client.connect();
 
-      const timestamp = new Date(sentMessage.date * 1000);
+      const peer = await client.getEntity(message.chatId);
+      const result = await sendTelegramMessage(client, peer, message.content, message.attachments);
 
-      // Get chat info
-      const chat = sentMessage.chat;
-      const conversationTitle =
-        chat.type === 'private'
-          ? `${chat.first_name || ''}${chat.last_name ? ' ' + chat.last_name : ''}`
-          : chat.title || 'Telegram Chat';
+      const timestamp = new Date(result.date * 1000);
 
-      // Create or find conversation
+      // Get dialog info
+      const dialog = await client.getDialogs({ limit: 100 });
+      const targetDialog = dialog.find(d => d.id?.toString() === message.chatId);
+
+      const conversationTitle = targetDialog?.title || 'Telegram Chat';
+
+      // Create or update conversation
       const conversation = await prisma.conversation.upsert({
         where: {
           userId_connectedAccountId_externalConversationId: {
@@ -217,41 +494,44 @@ export class TelegramProvider implements MessagingProvider {
           connectedAccountId: account.id,
           externalConversationId: message.chatId,
           title: conversationTitle,
-          lastMessagePreview: message.content.substring(0, 100),
+          lastMessagePreview: (message.content || (message.attachments || []).map((file) => file.filename).join(', ')).substring(0, 100),
           lastActivityAt: timestamp,
         },
         update: {
-          lastMessagePreview: message.content.substring(0, 100),
+          lastMessagePreview: (message.content || (message.attachments || []).map((file) => file.filename).join(', ')).substring(0, 100),
           lastActivityAt: timestamp,
         },
       });
 
-      // Get bot info for sender details
-      const botInfo = await bot.telegram.getMe();
+      const me = await client.getMe();
+      const senderId = me.id.toString();
+      const senderName = 'firstName' in me
+        ? `${me.firstName || ''}${('lastName' in me && me.lastName) ? ' ' + me.lastName : ''}`
+        : credentials.phoneNumber;
 
       // Create message record
       await prisma.message.create({
         data: {
           conversationId: conversation.id,
-          providerMessageId: sentMessage.message_id.toString(),
-          senderExternalId: botInfo.id.toString(),
-          senderName: botInfo.first_name,
-          senderUsername: botInfo.username,
-          content: message.content,
+          providerMessageId: result.id.toString(),
+          senderExternalId: senderId,
+          senderName,
+          content: message.content || '(Attachment)',
           type: 'text',
           direction: 'outgoing',
           status: 'sent',
           timestamp,
           metadata: {
-            chatType: chat.type,
-            chatId: chat.id,
+            attachments: (message.attachments || []).map(({ filename, mimeType, size }) => ({ filename, mimeType, size })),
           },
         },
       });
 
+      await client.disconnect();
+
       // Emit via Socket.IO
       try {
-        const { io } = require('../app');
+        const { io } = require('../../app');
         io.to(`user:${userId}`).emit('conversation:updated', {
           conversationId: conversation.id,
         });
@@ -260,112 +540,14 @@ export class TelegramProvider implements MessagingProvider {
       }
 
       return {
-        messageId: sentMessage.message_id.toString(),
+        messageId: result.id.toString(),
         conversationId: conversation.id,
         timestamp,
       };
     } catch (error: any) {
       console.error('Error sending new Telegram message:', error);
-      
-      // Provide specific error messages
-      if (error.response?.description) {
-        const description = error.response.description.toLowerCase();
-        
-        if (description.includes('chat not found')) {
-          throw new Error('Chat not found. The user must start a conversation with your bot first by sending /start');
-        } else if (description.includes('bot was blocked')) {
-          throw new Error('Bot was blocked by the user. Ask them to unblock your bot in Telegram.');
-        } else if (description.includes('user is deactivated')) {
-          throw new Error('User account is deactivated or deleted.');
-        } else if (description.includes('invalid')) {
-          throw new Error('Invalid chat ID. Please check the chat ID and try again.');
-        } else {
-          throw new Error(`Telegram API error: ${error.response.description}`);
-        }
-      }
-      
-      throw new Error('Failed to send Telegram message. Please check the chat ID and try again.');
+      await client.disconnect();
+      throw new Error(`Failed to send message: ${error.message}`);
     }
-  }
-
-  // Helper method to process incoming Telegram updates
-  async processUpdate(account: ConnectedAccount, userId: string, update: any): Promise<void> {
-    if (!update.message) {
-      return;
-    }
-
-    const message = update.message;
-    const chat = message.chat;
-    const from = message.from;
-
-    // Create or update conversation
-    const conversationTitle = 
-      chat.type === 'private' 
-        ? `${from.first_name}${from.last_name ? ' ' + from.last_name : ''}`
-        : chat.title || 'Telegram Chat';
-
-    const conversation = await prisma.conversation.upsert({
-      where: {
-        userId_connectedAccountId_externalConversationId: {
-          userId,
-          connectedAccountId: account.id,
-          externalConversationId: chat.id.toString(),
-        },
-      },
-      create: {
-        userId,
-        connectedAccountId: account.id,
-        externalConversationId: chat.id.toString(),
-        title: conversationTitle,
-        lastMessagePreview: message.text?.substring(0, 100) || '(Media)',
-        lastActivityAt: new Date(message.date * 1000),
-      },
-      update: {
-        lastMessagePreview: message.text?.substring(0, 100) || '(Media)',
-        lastActivityAt: new Date(message.date * 1000),
-        unreadCount: { increment: 1 },
-      },
-    });
-
-    // Messages received via polling are ALWAYS incoming (from other users to your bot)
-    // Outgoing messages (that you send) are created via sendMessage() before polling sees them
-    const isOutgoing = false;
-
-    // Create or update message to avoid duplicates
-    try {
-      await prisma.message.upsert({
-        where: {
-          conversationId_providerMessageId: {
-            conversationId: conversation.id,
-            providerMessageId: message.message_id.toString(),
-          },
-        },
-        update: {}, // Don't update if exists
-        create: {
-          conversationId: conversation.id,
-          providerMessageId: message.message_id.toString(),
-          senderExternalId: from.id.toString(),
-          senderName: `${from.first_name}${from.last_name ? ' ' + from.last_name : ''}`,
-          senderUsername: from.username,
-          content: message.text || '(Media message)',
-          type: 'text',
-          direction: isOutgoing ? 'outgoing' : 'incoming',
-          status: 'sent',
-          timestamp: new Date(message.date * 1000),
-          metadata: {
-            chatType: chat.type,
-            chatId: chat.id,
-          },
-        },
-      });
-    } catch (error: any) {
-      console.error('Error upserting Telegram message:', error);
-    }
-  }
-
-  private async getBotInfo(account: ConnectedAccount) {
-    const credentials = JSON.parse(decrypt(account.encryptedCredential)) as TelegramCredentials;
-    const bot = this.getBot(credentials);
-    return await bot.telegram.getMe();
   }
 }

@@ -8,10 +8,49 @@ import {
   ConnectedAccountResult,
   SyncResult,
   SendMessageResult,
+  OutgoingAttachment,
 } from '../../types';
 import { decrypt } from '../../utils/crypto';
 import { config } from '../../config/env';
 import { prisma } from '../../utils/db';
+import path from 'path';
+
+function safeHeader(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function buildRawEmail(headers: string[], content: string, attachments: OutgoingAttachment[] = []): string {
+  if (attachments.length === 0) return [...headers, '', content].join('\r\n');
+  const boundary = `oneinbox_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const parts = [
+    ...headers,
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    Buffer.from(content, 'utf8').toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd(),
+  ];
+
+  for (const attachment of attachments) {
+    const filename = path.basename(attachment.filename).replace(/[\r\n"\\]/g, '_');
+    const asciiFilename = filename.replace(/[^\x20-\x7E]/g, '_');
+    const encodedFilename = encodeURIComponent(filename).replace(/['()]/g, escape);
+    const mimeType = /^[\w.+-]+\/[\w.+-]+$/.test(attachment.mimeType) ? attachment.mimeType : 'application/octet-stream';
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${mimeType}; name="${asciiFilename}"; name*=UTF-8''${encodedFilename}`,
+      `Content-Disposition: attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodedFilename}`,
+      'Content-Transfer-Encoding: base64',
+      '',
+      attachment.buffer.toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd(),
+    );
+  }
+  parts.push(`--${boundary}--`, '');
+  return parts.join('\r\n');
+}
 
 interface GmailCredentials {
   accessToken: string;
@@ -134,7 +173,7 @@ export class GmailProvider implements MessagingProvider {
         }
         
         // Include subject in preview if different from sender
-        const subjectPreview = subject !== '(No subject)' ? ` â€¢ ${subject}` : '';
+        const subjectPreview = subject !== '(No subject)' ? ` · ${subject}` : '';
 
         // Create or update conversation
         const conversation = await prisma.conversation.upsert({
@@ -157,7 +196,6 @@ export class GmailProvider implements MessagingProvider {
             title: conversationTitle,
             lastMessagePreview: this.getMessagePreview(lastMessage) + subjectPreview,
             lastActivityAt: new Date(parseInt(lastMessage.internalDate || '0')),
-            unreadCount: { increment: 1 },
           },
         });
 
@@ -172,48 +210,39 @@ export class GmailProvider implements MessagingProvider {
         for (const message of messages) {
           if (!message.id) continue;
 
-          try {
-            const from = this.getHeader(message, 'From') || 'Unknown';
-            const to = this.getHeader(message, 'To') || '';
-            const userEmail = account.externalAccountId.toLowerCase();
+          const from = this.getHeader(message, 'From') || 'Unknown';
+          const to = this.getHeader(message, 'To') || '';
+          const userEmail = account.externalAccountId.toLowerCase();
+          const direction = from.toLowerCase().includes(userEmail) ? 'outgoing' : 'incoming';
 
-            // Determine direction
-            const direction = from.toLowerCase().includes(userEmail) ? 'outgoing' : 'incoming';
+          // Count only newly inserted messages so repeated syncs stay idempotent.
+          const inserted = await prisma.message.createMany({
+            skipDuplicates: true,
+            data: [{
+              conversationId: conversation.id,
+              providerMessageId: message.id,
+              senderExternalId: from,
+              senderName: this.extractName(from),
+              senderAddress: this.extractEmail(from),
+              content: this.getMessageBody(message),
+              type: 'email',
+              direction,
+              status: 'sent',
+              timestamp: new Date(parseInt(message.internalDate || '0')),
+              metadata: {
+                subject: this.getHeader(message, 'Subject'),
+                to,
+                cc: this.getHeader(message, 'Cc'),
+              },
+            }],
+          });
 
-            // Use upsert to avoid duplicate key errors
-            await prisma.message.upsert({
-              where: {
-                conversationId_providerMessageId: {
-                  conversationId: conversation.id,
-                  providerMessageId: message.id,
-                },
-              },
-              update: {}, // Don't update if exists
-              create: {
-                conversationId: conversation.id,
-                providerMessageId: message.id,
-                senderExternalId: from,
-                senderName: this.extractName(from),
-                senderAddress: this.extractEmail(from),
-                content: this.getMessageBody(message),
-                type: 'email',
-                direction,
-                status: 'sent',
-                timestamp: new Date(parseInt(message.internalDate || '0')),
-                metadata: {
-                  subject: this.getHeader(message, 'Subject'),
-                  to,
-                  cc: this.getHeader(message, 'Cc'),
-                },
-              },
+          messagesCreated += inserted.count;
+          if (inserted.count > 0 && direction === 'incoming') {
+            await prisma.conversation.update({
+              where: { id: conversation.id },
+              data: { unreadCount: { increment: inserted.count } },
             });
-
-            messagesCreated++;
-          } catch (error: any) {
-            // Message likely already exists
-            if (!error.code || error.code !== 'P2002') {
-              console.error('Error creating message:', error);
-            }
           }
         }
       }
@@ -373,14 +402,12 @@ export class GmailProvider implements MessagingProvider {
       const references = this.getHeader(lastMessage, 'References') || '';
 
       // Build RFC-compliant email
-      const email = [
-        `To: ${to}`,
-        `Subject: ${subject.startsWith('Re:') ? subject : 'Re: ' + subject}`,
-        `In-Reply-To: ${messageId}`,
-        `References: ${references} ${messageId}`.trim(),
-        '',
-        message.content,
-      ].join('\r\n');
+      const email = buildRawEmail([
+        `To: ${safeHeader(to || '')}`,
+        `Subject: ${safeHeader(subject.startsWith('Re:') ? subject : 'Re: ' + subject)}`,
+        ...(messageId ? [`In-Reply-To: ${safeHeader(messageId)}`] : []),
+        ...(messageId ? [`References: ${safeHeader(`${references} ${messageId}`)}`] : []),
+      ], message.content, message.attachments);
 
       // Encode in base64url
       const encodedMessage = Buffer.from(email)
@@ -424,7 +451,7 @@ export class GmailProvider implements MessagingProvider {
 
   async sendNewEmail(
     account: ConnectedAccount,
-    message: { to: string; subject?: string; content: string },
+    message: { to: string; subject?: string; content: string; attachments?: OutgoingAttachment[] },
     userId: string
   ): Promise<{
     messageId: string;
@@ -437,18 +464,16 @@ export class GmailProvider implements MessagingProvider {
     const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
 
     try {
-      // Get sender email
-      const profile = await gmail.users.getProfile({ userId: 'me' });
-      const fromEmail = profile.data.emailAddress || '';
+      // The connected account already stores the Gmail address. Avoid an
+      // extra profile request on every send.
+      const fromEmail = account.externalAccountId;
 
       // Build RFC-compliant email
-      const email = [
-        `From: ${fromEmail}`,
-        `To: ${message.to}`,
-        `Subject: ${message.subject || '(No Subject)'}`,
-        '',
-        message.content,
-      ].join('\r\n');
+      const email = buildRawEmail([
+        `From: ${safeHeader(fromEmail)}`,
+        `To: ${safeHeader(message.to)}`,
+        `Subject: ${safeHeader(message.subject || '(No Subject)')}`,
+      ], message.content, message.attachments);
 
       // Encode in base64url
       const encodedMessage = Buffer.from(email)
@@ -468,14 +493,10 @@ export class GmailProvider implements MessagingProvider {
       const sentMessageId = response.data.id!;
       const threadId = response.data.threadId!;
 
-      // Fetch the full message to get details
-      const sentMessage = await gmail.users.messages.get({
-        userId: 'me',
-        id: sentMessageId,
-      });
-
-      const subject = this.getHeader(sentMessage.data, 'Subject') || '(No Subject)';
-      const timestamp = new Date(parseInt(sentMessage.data.internalDate || '0'));
+      // Gmail's send response contains the message and thread ids. Use the
+      // submitted subject and local send time instead of another API roundtrip.
+      const subject = message.subject || '(No Subject)';
+      const timestamp = new Date();
 
       // Create or find conversation
       const conversation = await prisma.conversation.upsert({
@@ -491,11 +512,11 @@ export class GmailProvider implements MessagingProvider {
           connectedAccountId: account.id,
           externalConversationId: threadId,
           title: `To: ${message.to}`,
-          lastMessagePreview: message.content.substring(0, 100),
+          lastMessagePreview: (message.content || (message.attachments || []).map((file) => file.filename).join(', ')).substring(0, 100),
           lastActivityAt: timestamp,
         },
         update: {
-          lastMessagePreview: message.content.substring(0, 100),
+          lastMessagePreview: (message.content || (message.attachments || []).map((file) => file.filename).join(', ')).substring(0, 100),
           lastActivityAt: timestamp,
         },
       });
@@ -516,6 +537,7 @@ export class GmailProvider implements MessagingProvider {
           metadata: {
             subject,
             to: message.to,
+            attachments: (message.attachments || []).map(({ filename, mimeType, size }) => ({ filename, mimeType, size })),
           },
         },
       });
@@ -609,7 +631,22 @@ export class GmailProvider implements MessagingProvider {
 
   private getMessagePreview(message: any): string {
     const body = this.getMessageBody(message);
-    return body.substring(0, 100).replace(/\s+/g, ' ').trim();
+    return body
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<br\s*\/?\s*>|<\/(?:p|div|li|tr|h[1-6])\s*>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&#(\d+);/g, (_match, code: string) => String.fromCodePoint(Number(code)))
+      .replace(/&#x([\da-f]+);/gi, (_match, code: string) => String.fromCodePoint(parseInt(code, 16)))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100);
   }
 
   private extractName(from: string): string {
