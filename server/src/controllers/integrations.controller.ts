@@ -1,3 +1,4 @@
+import { GmailQuotaError } from '../providers/gmail/quota';
 import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { google } from 'googleapis';
@@ -478,6 +479,13 @@ export class IntegrationsController {
         message: 'Gmail sync triggered',
       });
     } catch (error) {
+      if (error instanceof GmailQuotaError) {
+        res.setHeader('Retry-After', Math.ceil(error.retryMs / 1000));
+        return res.status(429).json({
+          success: false,
+          error: { code: 'GMAIL_RATE_LIMIT', message: error.message },
+        });
+      }
       console.error('Gmail sync error:', error);
       res.status(500).json({
         success: false,

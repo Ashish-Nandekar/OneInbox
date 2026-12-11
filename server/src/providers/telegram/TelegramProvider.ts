@@ -1,3 +1,4 @@
+import { destroyTelegramClient } from './destroyTelegramClient';
 import { TelegramClient } from 'telegram';
 import { CustomFile } from 'telegram/client/uploads';
 import { StringSession } from 'telegram/sessions';
@@ -95,8 +96,6 @@ export class TelegramProvider implements MessagingProvider {
         tempSessionString: sessionString,
       });
 
-      await client.disconnect();
-
       return {
         phoneCodeHash: result.phoneCodeHash,
         tempSessionId,
@@ -104,6 +103,8 @@ export class TelegramProvider implements MessagingProvider {
     } catch (error: any) {
       console.error('Telegram phone auth initiation failed:', error);
       throw new Error(`Failed to send verification code: ${error.message}`);
+    } finally {
+      if (client) await destroyTelegramClient(client);
     }
   }
 
@@ -149,8 +150,6 @@ export class TelegramProvider implements MessagingProvider {
       // Save the session
       const sessionString = client.session.save() as unknown as string;
 
-      await client.disconnect();
-
       // Clean up pending session
       pendingAuthSessions.delete(tempSessionId);
 
@@ -179,6 +178,8 @@ export class TelegramProvider implements MessagingProvider {
       }
       
       throw new Error(`Verification failed: ${error.message}`);
+    } finally {
+      if (client) await destroyTelegramClient(client);
     }
   }
 
@@ -187,21 +188,22 @@ export class TelegramProvider implements MessagingProvider {
   }
 
   async disconnectAccount(account: ConnectedAccount): Promise<void> {
+    let client: TelegramClient | undefined;
     try {
       const credentials = JSON.parse(decrypt(account.encryptedCredential)) as TelegramCredentials;
-      const client = this.getClient(credentials.sessionString);
+      client = this.getClient(credentials.sessionString);
       
       await client.connect();
       
       // Log out from Telegram
       await client.invoke(new Api.auth.LogOut());
       
-      await client.disconnect();
-      
       console.log(`Disconnected Telegram account: ${account.displayName}`);
     } catch (error) {
       console.error('Error disconnecting Telegram account:', error);
       // Continue with disconnection even if logout fails
+    } finally {
+      if (client) await destroyTelegramClient(client);
     }
   }
 
@@ -325,8 +327,6 @@ export class TelegramProvider implements MessagingProvider {
         }
       }
 
-      await client.disconnect();
-
       return {
         conversationsCreated,
         conversationsUpdated,
@@ -334,8 +334,9 @@ export class TelegramProvider implements MessagingProvider {
       };
     } catch (error: any) {
       console.error('Telegram sync error:', error);
-      await client.disconnect();
       throw new Error(`Sync failed: ${error.message}`);
+    } finally {
+      if (client) await destroyTelegramClient(client);
     }
   }
 
@@ -425,8 +426,6 @@ export class TelegramProvider implements MessagingProvider {
       const peer = await client.getEntity(conversation.externalConversationId);
       const result = await sendTelegramMessage(client, peer, message.content, message.attachments);
 
-      await client.disconnect();
-
       return {
         providerMessageId: result.id.toString(),
         timestamp: new Date(result.date * 1000),
@@ -434,23 +433,25 @@ export class TelegramProvider implements MessagingProvider {
       };
     } catch (error: any) {
       console.error('Error sending Telegram message:', error);
-      await client.disconnect();
       throw new Error(`Failed to send message: ${error.message}`);
+    } finally {
+      if (client) await destroyTelegramClient(client);
     }
   }
 
   async validateCredentials(credentials: string): Promise<boolean> {
+    let client: TelegramClient | undefined;
     try {
       const creds = JSON.parse(decrypt(credentials)) as TelegramCredentials;
-      const client = this.getClient(creds.sessionString);
+      client = this.getClient(creds.sessionString);
       
       await client.connect();
       const me = await client.getMe();
-      await client.disconnect();
-      
       return !!me;
     } catch (error) {
       return false;
+    } finally {
+      if (client) await destroyTelegramClient(client);
     }
   }
 
@@ -527,8 +528,6 @@ export class TelegramProvider implements MessagingProvider {
         },
       });
 
-      await client.disconnect();
-
       // Emit via Socket.IO
       try {
         const { io } = require('../../app');
@@ -546,8 +545,9 @@ export class TelegramProvider implements MessagingProvider {
       };
     } catch (error: any) {
       console.error('Error sending new Telegram message:', error);
-      await client.disconnect();
       throw new Error(`Failed to send message: ${error.message}`);
+    } finally {
+      if (client) await destroyTelegramClient(client);
     }
   }
 }

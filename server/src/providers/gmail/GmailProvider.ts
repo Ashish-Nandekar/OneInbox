@@ -13,6 +13,7 @@ import {
 import { decrypt } from '../../utils/crypto';
 import { config } from '../../config/env';
 import { prisma } from '../../utils/db';
+import { gmailQuotaError } from './quota';
 import path from 'path';
 
 function safeHeader(value: string): string {
@@ -134,6 +135,13 @@ export class GmailProvider implements MessagingProvider {
     let conversationsUpdated = 0;
     let messagesCreated = 0;
 
+    const state = await prisma.syncState.findUnique({
+      where: { connectedAccountId: account.id },
+      select: { cursor: true },
+    });
+    // Keep only versions of fully imported threads in the recent window.
+    const versions = new Map<string, string>();
+    const checkpoint = () => JSON.stringify(Object.fromEntries(versions));
     try {
       // Fetch recent threads (50 most recent)
       const threadsResponse = await gmail.users.threads.list({
@@ -143,8 +151,19 @@ export class GmailProvider implements MessagingProvider {
 
       const threads = threadsResponse.data.threads || [];
 
+      if (state?.cursor) {
+        try {
+          const saved = JSON.parse(state.cursor);
+          for (const { id, historyId } of threads) {
+            if (id && historyId && saved?.[id] === historyId) versions.set(id, historyId);
+          }
+        } catch {
+          // An older cursor format requires a fresh import.
+        }
+      }
+
       for (const thread of threads) {
-        if (!thread.id) continue;
+        if (!thread.id || versions.has(thread.id)) continue;
 
         // Get full thread details
         const threadData = await gmail.users.threads.get({
@@ -245,15 +264,23 @@ export class GmailProvider implements MessagingProvider {
             });
           }
         }
+        if (thread.historyId) versions.set(thread.id, thread.historyId);
       }
 
       return {
+        cursor: checkpoint(),
         conversationsCreated,
         conversationsUpdated,
         messagesCreated,
       };
     } catch (error) {
-      console.error('Gmail sync error:', error);
+      const quota = gmailQuotaError(error);
+      if (quota) {
+        // Resume after a partial import without advancing lastSyncedAt.
+        if (versions.size) quota.cursor = checkpoint();
+        quota.messagesCreated = messagesCreated;
+        throw quota;
+      }
       
       // Handle specific Gmail API errors
       if (error && typeof error === 'object' && 'code' in error) {
@@ -265,7 +292,7 @@ export class GmailProvider implements MessagingProvider {
           
           // Emit socket event to notify user
           try {
-            const { io } = require('../app');
+            const { io } = require('../../app');
             io.to(`user:${userId}`).emit('account:needs_reconnection', {
               accountId: account.id,
               provider: 'gmail',
@@ -280,15 +307,9 @@ export class GmailProvider implements MessagingProvider {
         }
         
         if (apiError.code === 403 || apiError.status === 403) {
-          console.error('Gmail API quota exceeded - will retry on next sync');
-          // Don't throw - just log and continue
-          return {
-            conversationsCreated: 0,
-            conversationsUpdated: 0,
-            messagesCreated: 0,
-          };
+          throw new Error('Gmail denied access. Check account permissions.');
         }
-        
+
         if (apiError.code === 401 || apiError.status === 401) {
           console.error('Gmail API authentication failed - token may be expired');
           // Mark account as needs reconnection

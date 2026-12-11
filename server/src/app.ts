@@ -177,10 +177,10 @@ async function start() {
 
     // Start HTTP server
     httpServer.listen(config.port, () => {
-      console.log(`ðŸš€ Server running on ${config.urls.server}`);
-      console.log(`ðŸ“¡ Socket.IO ready`);
-      console.log(`ðŸ“§ Gmail sync manager initialized`);
-      console.log(`ðŸ’¬ Telegram polling manager initialized`);
+      console.log(`Server running on ${config.urls.server}`);
+      console.log(`Socket.IO ready`);
+      console.log(`Gmail sync manager initialized`);
+      console.log(`Telegram polling manager initialized`);
     });
   } catch (error) {
     console.error('Failed to start server:', error);

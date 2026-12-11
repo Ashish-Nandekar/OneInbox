@@ -1,18 +1,20 @@
 ﻿import { Provider } from '@prisma/client';
 import { prisma } from '../utils/db';
 import { GmailProvider } from '../providers/gmail/GmailProvider';
-import { lockManager } from '../utils/lock';
+import { GmailQuotaError } from '../providers/gmail/quota';
 import { config } from '../config/env';
 import { io } from '../app';
 
 interface SyncInstance {
   accountId: string;
   userId: string;
-  intervalId: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
 }
 
 export class GmailSyncManager {
   private syncInstances: Map<string, SyncInstance> = new Map();
+  private running = new Map<string, Promise<void>>();
+  private limits = new Map<string, { failures: number; until: number }>();
   private gmailProvider: GmailProvider;
 
   constructor() {
@@ -34,48 +36,33 @@ export class GmailSyncManager {
       throw new Error('Invalid Gmail account');
     }
 
-    const instance: SyncInstance = {
-      accountId,
-      userId,
-      intervalId: null as any,
-    };
-
-    // Start syncing
-    const sync = async () => {
-      try {
-        await this.syncAccount(accountId, userId);
-      } catch (error) {
-        console.error(`Gmail sync error for account ${accountId}:`, error);
-        
-        // Update sync state with error
-        await prisma.syncState.upsert({
-          where: { connectedAccountId: accountId },
-          create: {
-            connectedAccountId: accountId,
-            status: 'error',
-            errorMessage: error instanceof Error ? error.message : 'Unknown error',
-          },
-          update: {
-            status: 'error',
-            errorMessage: error instanceof Error ? error.message : 'Unknown error',
-          },
-        });
-      }
-    };
-
-    // Sync immediately, then on interval
-    sync();
-    instance.intervalId = setInterval(sync, config.sync.gmailSyncInterval);
-
+    if (this.syncInstances.has(accountId)) return;
+    const instance: SyncInstance = { accountId, userId };
     this.syncInstances.set(accountId, instance);
-    console.log(`Started Gmail sync for account ${accountId}`);
+    void this.poll(instance);
+  }
+
+  private async poll(instance: SyncInstance) {
+    const { accountId, userId } = instance;
+    try {
+      await this.syncAccount(accountId, userId);
+    } catch (error) {
+      console.warn('Gmail sync paused:', error instanceof Error ? error.message : 'Unknown error');
+    } finally {
+      if (this.syncInstances.get(accountId) === instance) {
+        const remaining = (this.limits.get(accountId)?.until ?? 0) - Date.now();
+        const interval = Math.max(1000, config.sync.gmailSyncInterval || 30000);
+        instance.timer = setTimeout(() => void this.poll(instance), Math.min(2147483647, Math.max(interval, remaining)));
+      }
+    }
   }
 
   stopSync(accountId: string) {
     const instance = this.syncInstances.get(accountId);
     
     if (instance) {
-      clearInterval(instance.intervalId);
+      clearTimeout(instance.timer);
+      this.limits.delete(accountId);
       this.syncInstances.delete(accountId);
       console.log(`Stopped Gmail sync for account ${accountId}`);
     }
@@ -88,17 +75,17 @@ export class GmailSyncManager {
   }
 
   private async syncAccount(accountId: string, userId: string) {
-    const lockKey = `gmail-sync-${accountId}`;
-    
-    // Skip if already syncing
-    if (lockManager.isLocked(lockKey)) {
-      console.log(`Sync already in progress for account ${accountId}, skipping`);
-      return;
-    }
-    
-    // Acquire lock
-    const release = await lockManager.acquire(lockKey);
-    
+    const active = this.running.get(accountId);
+    if (active) return active;
+    const remaining = (this.limits.get(accountId)?.until ?? 0) - Date.now();
+    if (remaining > 0) throw new GmailQuotaError(remaining);
+
+    const task = this.runSync(accountId, userId).finally(() => this.running.delete(accountId));
+    this.running.set(accountId, task);
+    return task;
+  }
+
+  private async runSync(accountId: string, userId: string) {
     try {
       const account = await prisma.connectedAccount.findUnique({
         where: { id: accountId },
@@ -122,33 +109,47 @@ export class GmailSyncManager {
 
       const result = await this.gmailProvider.sync(account, userId);
 
-      // Update sync state
+      this.limits.delete(accountId);
       await prisma.syncState.update({
         where: { connectedAccountId: accountId },
         data: {
           status: 'idle',
+          cursor: result.cursor,
           lastSyncedAt: new Date(),
           errorMessage: null,
         },
       });
 
-      // Emit Socket.IO events if new messages
-      if (result.messagesCreated > 0) {
-        io.to(`user:${userId}`).emit('sync:completed', {
-          accountId,
-          provider: 'gmail',
-          messagesCreated: result.messagesCreated,
-        });
-
-        io.to(`user:${userId}`).emit('conversations:updated');
-      }
-
-      console.log(`Gmail sync completed for ${accountId}:`, result);
+      this.notify(accountId, userId, result.messagesCreated);
     } catch (error) {
+      const quota = error instanceof GmailQuotaError ? error : undefined;
+      if (quota) {
+        const failures = (this.limits.get(accountId)?.failures ?? 0) + 1;
+        quota.retryMs = Math.max(quota.retryMs, Math.min(900000, 60000 * 2 ** (failures - 1)));
+        this.limits.set(accountId, { failures, until: Date.now() + quota.retryMs });
+      }
+      try {
+        await prisma.syncState.update({
+          where: { connectedAccountId: accountId },
+          data: {
+            status: 'error',
+            errorMessage: error instanceof Error ? error.message : 'Gmail sync failed',
+            cursor: quota?.cursor,
+          },
+        });
+      } catch {
+        console.warn('Unable to save Gmail sync error state');
+      }
+      if (quota?.messagesCreated) io.to(`user:${userId}`).emit('conversations:updated');
       throw error;
-    } finally {
-      release();
     }
+  }
+
+  private notify(accountId: string, userId: string, messagesCreated: number) {
+    if (!messagesCreated) return;
+    const room = io.to(`user:${userId}`);
+    room.emit('sync:completed', { accountId, provider: 'gmail', messagesCreated });
+    room.emit('conversations:updated');
   }
 
   async triggerManualSync(accountId: string, userId: string) {

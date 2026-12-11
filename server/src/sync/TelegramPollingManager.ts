@@ -1,4 +1,5 @@
-﻿import { TelegramClient } from 'telegram';
+﻿import { destroyTelegramClient } from '../providers/telegram/destroyTelegramClient';
+import { TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions';
 import { NewMessage, NewMessageEvent } from 'telegram/events';
 import { Provider } from '@prisma/client';
@@ -52,10 +53,15 @@ export class TelegramPollingManager {
     }
 
     const credentials = JSON.parse(decrypt(account.encryptedCredential)) as TelegramCredentials;
+    if (this.syncInstances.has(accountId)) return;
     const client = this.getClient(credentials.sessionString);
 
     try {
       await client.connect();
+      if (this.syncInstances.has(accountId)) {
+        await destroyTelegramClient(client);
+        return;
+      }
 
       const instance: SyncInstance = {
         accountId,
@@ -94,6 +100,8 @@ export class TelegramPollingManager {
       // Perform initial sync to fetch recent messages
       await this.performInitialSync(instance);
     } catch (error) {
+      if (this.syncInstances.get(accountId)?.client === client) this.syncInstances.delete(accountId);
+      await destroyTelegramClient(client);
       console.error(`Failed to start Telegram sync for account ${accountId}:`, error);
       
       await prisma.syncState.upsert({
@@ -117,14 +125,9 @@ export class TelegramPollingManager {
     const instance = this.syncInstances.get(accountId);
 
     if (instance) {
-      try {
-        await instance.client.disconnect();
-        instance.connected = false;
-      } catch (error) {
-        console.error(`Error disconnecting Telegram client for ${accountId}:`, error);
-      }
-
       this.syncInstances.delete(accountId);
+      instance.connected = false;
+      await destroyTelegramClient(instance.client);
       console.log(`Stopped Telegram sync for account ${accountId}`);
     }
   }
